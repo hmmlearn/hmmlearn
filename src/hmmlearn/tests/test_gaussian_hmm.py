@@ -218,7 +218,7 @@ class GaussianHMMTestMixin:
         h.covars_weight = covars_weight
 
         lengths = [200] * 10
-        X, _state_sequence = h.sample(sum(lengths), random_state=self.prng)
+        X, state_sequence = h.sample(sum(lengths), random_state=self.prng)
 
         # Re-initialize the parameters and check that we can converge to
         # the original parameter values.
@@ -243,15 +243,24 @@ class GaussianHMMTestMixin:
         assert_allclose(sorted(h.means_.ravel().tolist()),
                         sorted(h_learn.means_.ravel().tolist()),
                         0.01)
-        # b) covars are hard to estimate precisely from a relatively small
-        #    sample, thus the large threshold
-
-        # account for how we store the covars_compressed
-        orig = np.broadcast_to(h._covars_, h_learn._covars_.shape)
-        assert_allclose(
-            sorted(orig.ravel().tolist()),
-            sorted(h_learn._covars_.ravel().tolist()),
-            10)
+        if self.covariance_type == 'tied':
+            # The means are far apart, so the generating states give an
+            # independent reference for the pooled sample covariance.
+            scatter = np.zeros((self.n_features, self.n_features))
+            for state in range(self.n_components):
+                samples = X[state_sequence == state]
+                centered = samples - samples.mean(axis=0)
+                scatter += centered.T @ centered
+            expected = (scatter + h_learn.covars_prior) / len(X)
+            assert_allclose(h_learn._covars_, expected, atol=1e-8)
+        else:
+            # Covars are hard to estimate precisely from a relatively small
+            # sample, thus the large threshold.
+            orig = np.broadcast_to(h._covars_, h_learn._covars_.shape)
+            assert_allclose(
+                sorted(orig.ravel().tolist()),
+                sorted(h_learn._covars_.ravel().tolist()),
+                10)
 
 
 class TestGaussianHMMWithSphericalCovars(GaussianHMMTestMixin):
