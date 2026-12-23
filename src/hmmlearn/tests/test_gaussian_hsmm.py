@@ -10,7 +10,7 @@ from numpy.testing import assert_allclose
 
 from .. import hsmm as hsmm_module
 from ..hsmm import GaussianHSMM
-from . import assert_log_likelihood_increasing, make_covar_matrix, normalized
+from . import assert_log_likelihood_increasing
 
 
 # ---------------------------------------------------------------------------
@@ -394,3 +394,86 @@ def test_score_samples_shape():
     assert np.isfinite(ll)
     assert posteriors.shape == (X.shape[0], 2)
     assert_allclose(posteriors.sum(axis=1), 1.0, atol=1e-6)
+
+
+# ---------------------------------------------------------------------------
+# Numerical correctness
+# ---------------------------------------------------------------------------
+
+
+def _short_and_long_durations(n_components=2):
+    n = n_components
+    model = GaussianHSMM(n_components=n, max_duration=8, random_state=0)
+    model.startprob_ = np.full(n, 1 / n)
+    model.transmat_ = (np.ones((n, n)) - np.eye(n)) / (n - 1)
+    model.means_ = 10.0 * np.arange(n)[:, None]
+    model.covars_ = np.ones((n, 1))
+    model.dur_lambda_ = np.linspace(1, 6, n)
+    model.n_features = 1
+    return model
+
+
+def _brute_force_score(model, X):
+    """Sum over all segmentations; the last segment may be cut off."""
+    n, n_max = model.n_components, model.max_duration
+    dur = model._dur_probs()
+    lik = np.exp(model._compute_log_likelihood(X))
+
+    def rest(t, state):
+        total = 0
+        for d in range(1, n_max + 1):
+            seen = lik[t:t + d, state].prod() * dur[state, d - 1]
+            if t + d >= len(X):
+                total += seen
+            else:
+                total += seen * sum(model.transmat_[state, j] * rest(t + d, j)
+                                    for j in range(n) if j != state)
+        return total
+
+    return np.log(sum(model.startprob_[i] * rest(0, i) for i in range(n)))
+
+
+def test_score_matches_enumeration():
+    model = _short_and_long_durations(3)
+    model.means_ = np.array([[0.0], [1.0], [2.0]])
+    X, _ = model.sample(7, random_state=3)
+    assert_allclose(model.score(X), _brute_force_score(model, X))
+
+
+def test_duration_rates_are_recovered():
+    true = _short_and_long_durations()
+    X, _ = true.sample(4000, random_state=1)
+    model = GaussianHSMM(n_components=2, max_duration=8, n_iter=30, tol=1e-6,
+                         random_state=0).fit(X)
+    order = np.argsort(model.means_.ravel())
+    assert_allclose(model.dur_lambda_[order], [1, 6], atol=0.4)
+    # The maximum likelihood fit cannot be worse than the true parameters.
+    assert model.score(X) >= true.score(X)
+
+
+@pytest.mark.parametrize("lam", [1e-3, 0.7, 4.0, 30.0])
+def test_fit_dur_lambda_inverts_truncated_mean(lam):
+    model = GaussianHSMM(n_components=2, max_duration=8)
+    mean = model._dur_probs([lam])[0] @ np.arange(1, 9)
+    assert_allclose(model._fit_dur_lambda(mean), lam, rtol=1e-6)
+
+
+def test_stationary_distribution_is_time_occupancy():
+    model = _short_and_long_durations()
+    _, Z = model.sample(20000, random_state=0)
+    assert_allclose(model.get_stationary_distribution(),
+                    np.bincount(Z) / len(Z), atol=0.02)
+
+
+def test_fixed_diagonal_is_not_counted_as_parameters():
+    n_scalars = _short_and_long_durations(3)._get_n_fit_scalars_per_param()
+    assert n_scalars["t"] == 3
+
+
+def test_states_without_exit_raise():
+    model = _short_and_long_durations()
+    model.transmat_ = np.eye(2)
+    with pytest.raises(ValueError, match="off the diagonal"):
+        model.score(np.zeros((5, 1)))
+    with pytest.raises(ValueError, match="at least 2 components"):
+        GaussianHSMM(n_components=1).fit(np.random.rand(30, 1))

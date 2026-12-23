@@ -5,13 +5,13 @@ The :mod:`hmmlearn.hsmm` module implements hidden semi-Markov models.
 import logging
 
 import numpy as np
+from scipy.optimize import brentq
 from scipy.special import logsumexp
 from scipy.stats import poisson as poisson_dist
 from sklearn.utils import check_random_state
-from sklearn.utils.validation import check_array, check_is_fitted
+from sklearn.utils.validation import check_is_fitted
 
 from . import _hmmc, _utils
-from .base import BaseHMM
 from .hmm import GaussianHMM
 from .utils import normalize, log_normalize
 
@@ -124,7 +124,6 @@ class GaussianHSMM(GaussianHMM):
         verbose=False,
         params="stmcd",
         init_params="stmcd",
-        implementation="log",
     ):
         super().__init__(
             n_components=n_components,
@@ -143,7 +142,7 @@ class GaussianHSMM(GaussianHMM):
             verbose=verbose,
             params=params,
             init_params=init_params,
-            implementation=implementation,
+            implementation="log",
         )
         self.max_duration = max_duration
 
@@ -152,6 +151,10 @@ class GaussianHSMM(GaussianHMM):
     # ------------------------------------------------------------------
 
     def _init(self, X, lengths=None):
+        if self.n_components < 2:
+            raise ValueError(
+                "GaussianHSMM needs at least 2 components, because "
+                "self-transitions are forbidden.")
         super()._init(X, lengths)
         if self._needs_init("d", "dur_lambda_"):
             self.dur_lambda_ = np.full(self.n_components,
@@ -162,28 +165,38 @@ class GaussianHSMM(GaussianHMM):
 
     def _check(self):
         super()._check()
-        self.dur_lambda_ = np.asarray(self.dur_lambda_)
+        self.dur_lambda_ = np.asarray(self.dur_lambda_, dtype=float)
         if self.dur_lambda_.shape != (self.n_components,):
             raise ValueError(
                 "dur_lambda_ must have shape (n_components,); "
                 f"got {self.dur_lambda_.shape}")
         if not np.all(self.dur_lambda_ > 0):
             raise ValueError("All dur_lambda_ values must be positive.")
+        if self.implementation != "log":
+            raise ValueError("GaussianHSMM only supports the log implementation.")
         if self.max_duration < 1:
             raise ValueError("max_duration must be at least 1.")
+        if np.any(np.delete(self.transmat_.ravel(),
+                            np.s_[::self.n_components + 1])
+                  .reshape(self.n_components, -1).sum(axis=1) <= 0):
+            raise ValueError(
+                "Each row of transmat_ must have a positive entry off the "
+                "diagonal, because self-transitions are forbidden.")
         np.fill_diagonal(self.transmat_, 0.0)
         normalize(self.transmat_, axis=1)
 
     def _get_n_fit_scalars_per_param(self):
         d = super()._get_n_fit_scalars_per_param()
         d["d"] = self.n_components
+        # The diagonal of transmat_ is fixed at zero.
+        d["t"] = self.n_components * (self.n_components - 2)
         return d
 
     # ------------------------------------------------------------------
     # Duration helpers
     # ------------------------------------------------------------------
 
-    def _dur_probs(self):
+    def _dur_probs(self, lambdas=None):
         """Return normalised Poisson PMF on {1,...,D_max} for each state.
 
         Returns
@@ -195,11 +208,47 @@ class GaussianHSMM(GaussianHMM):
         d_vals = np.arange(1, D + 1)            # (D,)
         log_pmf = np.array([
             poisson_dist.logpmf(d_vals, lam)
-            for lam in self.dur_lambda_
+            for lam in (self.dur_lambda_ if lambdas is None else lambdas)
         ])                                       # (N, D)
         log_pmf -= logsumexp(log_pmf, axis=1, keepdims=True)
         with np.errstate(under="ignore"):
             return np.exp(log_pmf)               # (N, D)
+
+    def _fit_dur_lambda(self, mean):
+        """Return the rate whose truncated Poisson has the given mean.
+
+        This is the maximum likelihood estimate: the truncated Poisson is an
+        exponential family, so the MLE matches the expected duration. The rate
+        itself is not the mean, because of the truncation to {1,...,D_max}.
+        """
+        d_vals = np.arange(1, self.max_duration + 1)
+
+        def excess(log_lam):
+            return self._dur_probs([np.exp(log_lam)])[0] @ d_vals - mean
+
+        # The mean increases with the rate, from 1 to D_max.
+        lower, upper = np.log(1e-6), np.log(1e3 * self.max_duration)
+        if excess(lower) >= 0:
+            return np.exp(lower)
+        if excess(upper) <= 0:
+            return np.exp(upper)
+        return np.exp(brentq(excess, lower, upper))
+
+    def get_stationary_distribution(self):
+        """Compute the long-run fraction of time spent in each state.
+
+        This weights the stationary distribution of the segments by their mean
+        duration.
+        """
+        check_is_fitted(self, ["transmat_", "dur_lambda_"])
+        # Solve pi @ transmat_ = pi with sum(pi) = 1. Unlike picking an
+        # eigenvector, this also works if transmat_ is periodic.
+        n = self.n_components
+        a = np.vstack([self.transmat_.T - np.eye(n), np.ones(n)])
+        segments = np.linalg.lstsq(a, np.r_[np.zeros(n), 1], rcond=None)[0]
+        occupancy = segments * (
+            self._dur_probs() @ np.arange(1, self.max_duration + 1))
+        return occupancy / occupancy.sum()
 
     # ------------------------------------------------------------------
     # Augmented-model construction
@@ -356,16 +405,14 @@ class GaussianHSMM(GaussianHMM):
         np.fill_diagonal(self.transmat_, 0.0)
         normalize(self.transmat_, axis=1)
 
-        # Update Poisson duration rates: MLE is the expected mean duration.
+        # Update Poisson duration rates.
         if "d" in self.params:
             d_vals = np.arange(1, self.max_duration + 1)   # (D,)
             for i in range(self.n_components):
                 total = stats["dur"][i].sum()
                 if total > 0:
-                    new_lambda = (stats["dur"][i] @ d_vals) / total
-                    # Clip to a sensible range.
-                    self.dur_lambda_[i] = np.clip(new_lambda, 0.5,
-                                                  self.max_duration)
+                    self.dur_lambda_[i] = self._fit_dur_lambda(
+                        (stats["dur"][i] @ d_vals) / total)
 
     # ------------------------------------------------------------------
     # Sampling
@@ -460,7 +507,7 @@ class GaussianHSMM(GaussianHMM):
 
     def _decode_viterbi(self, X):
         """HSMM Viterbi path via augmented model."""
-        N, D = self.n_components, self.max_duration
+        D = self.max_duration
         aug_start, aug_trans = self._augment_params()
         log_fp = self._compute_log_likelihood(X)
         log_fp_aug = np.repeat(log_fp, D, axis=1)
