@@ -5,7 +5,8 @@ The :mod:`hmmlearn.hmm` module implements hidden Markov models.
 import logging
 
 import numpy as np
-from scipy import linalg
+from scipy import linalg, optimize
+from scipy.stats import nbinom
 from sklearn import cluster
 from sklearn.utils import check_random_state
 
@@ -1218,11 +1219,10 @@ class NegativeBinomialHMM(_emissions.BaseNegativeBinomialHMM):
                 km.cluster_centers_, np.finfo(float).eps)
         self.lambdas_ = np.atleast_2d(self.lambdas_)
         if self._needs_init("r", "dispersions_"):
-            mu = self.lambdas_.mean(axis=1, keepdims=True)
+            mu = self.lambdas_
             var = np.maximum(X.var(axis=0, keepdims=True), mu + 1e-6)
             r_init = np.maximum(mu ** 2 / (var - mu), 1.0)
-            self.dispersions_ = np.broadcast_to(
-                r_init, self.lambdas_.shape).copy()
+            self.dispersions_ = r_init
         self.dispersions_ = np.atleast_2d(self.dispersions_)
 
     def _do_mstep(self, stats):
@@ -1235,7 +1235,33 @@ class NegativeBinomialHMM(_emissions.BaseNegativeBinomialHMM):
                 stats['obs'] / np.maximum(post, 1e-300), 1e-300)
 
         if 'r' in self.params:
-            mu = stats['obs'] / np.maximum(post, 1e-300)
-            e_x2 = stats['obs2'] / np.maximum(post, 1e-300)
-            var = np.maximum(e_x2 - mu ** 2, mu + 1e-6)
-            self.dispersions_ = np.maximum(mu ** 2 / (var - mu), 1e-6)
+            obs, posteriors = map(np.concatenate, zip(*stats['samples']))
+            for f in range(self.n_features):
+                counts, idx = np.unique(obs[:, f], return_inverse=True)
+                for c in range(self.n_components):
+                    weights = np.bincount(idx, weights=posteriors[:, c])
+                    self.dispersions_[c, f] = self._fit_dispersion(
+                        counts, weights, self.lambdas_[c, f],
+                        self.dispersions_[c, f])
+
+    @staticmethod
+    def _fit_dispersion(counts, weights, mu, current):
+        """
+        Maximize the expected log-likelihood over the dispersion, given the mean.
+
+        There is no closed form. If the counts are not overdispersed, the
+        likelihood increases towards the Poisson limit, and the upper bound is
+        returned.
+        """
+        def neg_llf(log_r):
+            r = np.exp(log_r)
+            return -weights @ nbinom.logpmf(counts, n=r, p=r / (r + mu))
+
+        bounds = np.log([1e-6, 1e6])
+        res = optimize.minimize_scalar(
+            neg_llf, bounds=bounds, method="bounded",
+            options={"xatol": 1e-8})
+        # Keep the best of the optimum, the bound and the current value, so that
+        # the likelihood never decreases.
+        candidates = [res.x, bounds[1], np.log(current)]
+        return np.exp(min(candidates, key=neg_llf))

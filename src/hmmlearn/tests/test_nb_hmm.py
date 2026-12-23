@@ -9,13 +9,14 @@ Zucchini, W., MacDonald, I. L., & Langrock, R. (2016). Hidden Markov Models
 for Time Series: An Introduction Using R (2nd ed.). CRC Press.
 """
 
-import importlib
-import importlib.util
-import sys
-
 import numpy as np
 import pytest
 from numpy.testing import assert_allclose
+from scipy import optimize
+from scipy.stats import nbinom
+
+from hmmlearn import hmm
+from hmmlearn.hmm import NegativeBinomialHMM
 
 # hmmlearn/utils.py uses `a_sum.shape = shape` which is deprecated in NumPy 2.5.
 # This is a pre-existing upstream issue that also affects test_poisson_hmm.py.
@@ -23,34 +24,6 @@ from numpy.testing import assert_allclose
 pytestmark = pytest.mark.filterwarnings(
     "ignore::DeprecationWarning:hmmlearn.utils"
 )
-
-
-# ---------------------------------------------------------------------------
-# Load NegativeBinomialHMM from the local source tree (can't pip-install
-# on this machine because the C extension requires MSVC).
-# ---------------------------------------------------------------------------
-
-_HMMLEARN_SRC = __file__.split("tests")[0]
-
-def _reload():
-    """Re-import hmmlearn.{_emissions,hmm} from source."""
-    for key in ["hmmlearn._emissions", "hmmlearn.hmm"]:
-        if key in sys.modules:
-            del sys.modules[key]
-    spec = importlib.util.spec_from_file_location(
-        "hmmlearn._emissions", _HMMLEARN_SRC + "_emissions.py")
-    em = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(em)
-    sys.modules["hmmlearn._emissions"] = em
-
-    spec2 = importlib.util.spec_from_file_location(
-        "hmmlearn.hmm", _HMMLEARN_SRC + "hmm.py")
-    hmm = importlib.util.module_from_spec(spec2)
-    spec2.loader.exec_module(hmm)
-    return hmm.NegativeBinomialHMM
-
-
-NegativeBinomialHMM = _reload()
 
 
 # ---------------------------------------------------------------------------
@@ -77,15 +50,7 @@ def _make_model(lambdas, dispersions, startprob=None, transmat=None,
 # ---------------------------------------------------------------------------
 
 
-def test_importable():
-    assert NegativeBinomialHMM is not None
-
-
 def test_in_all():
-    spec = importlib.util.spec_from_file_location(
-        "hmmlearn.hmm_all", _HMMLEARN_SRC + "hmm.py")
-    hmm = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(hmm)
     assert "NegativeBinomialHMM" in hmm.__all__
 
 
@@ -264,3 +229,46 @@ def test_check_raises_wrong_shape_lambdas():
     m.lambdas_ = np.array([[5.0, 1.0], [20.0, 2.0]])  # 2 features, 1 actual
     with pytest.raises(ValueError):
         m._check()
+
+
+# ---------------------------------------------------------------------------
+# Maximum likelihood
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("seed", range(4))
+def test_em_never_decreases_likelihood(seed):
+    """Strongly overlapping, overdispersed states."""
+    true = _make_model([3.0, 12.0], [0.5, 1.0],
+                       transmat=np.array([[0.8, 0.2], [0.2, 0.8]]))
+    X, _ = true.sample(600, random_state=seed)
+    model = NegativeBinomialHMM(n_components=2, n_iter=40, tol=-np.inf,
+                                random_state=seed).fit(X)
+    assert np.diff(model.monitor_.history).min() > -1e-6
+
+
+def test_one_state_is_negative_binomial_mle():
+    """With one state, the fit is the MLE of an i.i.d. sample."""
+    X = np.random.RandomState(0).negative_binomial(
+        [0.8, 4.0], [0.1, 0.4], size=(400, 2))
+    model = NegativeBinomialHMM(n_components=1, n_iter=5).fit(X)
+
+    def neg_llf(theta, x):
+        mu, r = np.exp(theta)
+        return -nbinom.logpmf(x, r, r / (r + mu)).sum()
+
+    for f in range(2):
+        res = optimize.minimize(neg_llf, [1.0, 0.0], args=(X[:, f],),
+                                method="Nelder-Mead",
+                                options={"xatol": 1e-8, "fatol": 1e-8})
+        fitted = [model.lambdas_[0, f], model.dispersions_[0, f]]
+        assert_allclose(fitted, np.exp(res.x), rtol=1e-4)
+
+
+def test_counts_without_overdispersion_approach_poisson():
+    X = np.random.RandomState(0).binomial(10, 0.5, size=(300, 1))
+    model = NegativeBinomialHMM(n_components=1, n_iter=5).fit(X)
+    poisson = hmm.PoissonHMM(n_components=1, lambdas_prior=1, lambdas_weight=0)
+    poisson.startprob_, poisson.transmat_ = np.ones(1), np.ones((1, 1))
+    poisson.lambdas_ = model.lambdas_
+    assert_allclose(model.score(X), poisson.score(X), rtol=1e-4)

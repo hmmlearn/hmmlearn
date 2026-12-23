@@ -445,7 +445,8 @@ class BaseNegativeBinomialHMM(BaseHMM):
         stats = super()._initialize_sufficient_statistics()
         stats['post'] = np.zeros(self.n_components)
         stats['obs'] = np.zeros((self.n_components, self.n_features))
-        stats['obs2'] = np.zeros((self.n_components, self.n_features))
+        # The likelihood of the dispersions has no finite sufficient statistic.
+        stats['samples'] = []
         return stats
 
     def _accumulate_sufficient_statistics(self, stats, obs, lattice,
@@ -455,7 +456,8 @@ class BaseNegativeBinomialHMM(BaseHMM):
         if 'l' in self.params or 'r' in self.params:
             stats['post'] += posteriors.sum(axis=0)
             stats['obs'] += posteriors.T @ obs
-            stats['obs2'] += posteriors.T @ (obs ** 2)
+        if 'r' in self.params:
+            stats['samples'].append((obs, posteriors))
 
     def _generate_sample_from_state(self, state, random_state):
         mu = self.lambdas_[state]
