@@ -217,7 +217,7 @@ between the last observation of one sequence and the first of the next.
 
 Finally, just call the desired method with ``X`` and ``lengths``:
 
->>> hmm.GaussianHMM(n_components=3).fit(X, lengths)
+>>> hmm.GaussianHMM(n_components=2, random_state=0).fit(X, lengths)
 GaussianHMM(...
 
 Saving and loading HMM
