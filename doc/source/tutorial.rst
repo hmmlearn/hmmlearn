@@ -201,9 +201,23 @@ then compute an array of sequence lengths:
 >>> X = np.concatenate([X1, X2])
 >>> lengths = [len(X1), len(X2)]
 
+Each row of ``X`` is one observation, and each column is a feature of that
+observation. Concatenate sequences along the observation axis. They can
+have different lengths, but they must have the same number of features.
+Here, the two sequences have five and four observations of one feature:
+
+>>> X.shape
+(9, 1)
+>>> lengths
+[5, 4]
+
+The lengths tell the model where each sequence starts and ends. The model
+uses the same parameters for both sequences and does not count a transition
+between the last observation of one sequence and the first of the next.
+
 Finally, just call the desired method with ``X`` and ``lengths``:
 
->>> hmm.GaussianHMM(n_components=3).fit(X, lengths)
+>>> hmm.GaussianHMM(n_components=2, random_state=0).fit(X, lengths)
 GaussianHMM(...
 
 Saving and loading HMM
