@@ -209,6 +209,18 @@ class TestGMMHMMWithSphericalCovars(GMMHMMTestMixin):
 class TestGMMHMMWithDiagCovars(GMMHMMTestMixin):
     covariance_type = 'diag'
 
+    def test_criterion_parameter_count(self):
+        h = self.new_hmm("log")
+        X, _ = h.sample(20)
+        log_likelihood = h.score(X)
+        # Three states with two 2D Gaussians each: 2 initial probabilities,
+        # 6 transition probabilities, 12 means, 12 variances and one free
+        # mixture weight per state.
+        n_params = 2 + 6 + 12 + 12 + 3
+        assert_allclose(h.aic(X), -2 * log_likelihood + 2 * n_params)
+        assert_allclose(h.bic(X), -2 * log_likelihood
+                        + np.log(len(X)) * n_params)
+
 
 class TestGMMHMMWithTiedCovars(GMMHMMTestMixin):
     covariance_type = 'tied'
